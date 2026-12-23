@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>只写一个槽位，为什么九个专家都变了？｜DeepSeek V4.1 草稿 EPLB 排查实录</title>
+<meta name="description" content="从 DSpark 接受率随迁移下降，到 BF16 FRACTAL_NZ 槽位 0 的单卡复现。记录 Ascend A3 上的 G1–G9 实验、脱敏日志、两次修复和回归方法。">
+<meta name="theme-color" content="#103d40">
+<link rel="canonical" href="https://hualimin.github.io/deepinfer-eplb-share/posts/dspark-eplb-nz-writeback/">
+<link rel="stylesheet" href="article.css">
+</head>
+<body id="top">
+<a class="skip" href="#article">跳至正文</a>
+<div class="shell mast"><a href="../../"><span class="mark" aria-hidden="true"></span>DeepInfer · EPLB 技术分享</a><time datetime="2026-12-23">2026-12-23</time></div>
+<header class="cover">
+<div class="shell hero">
+<div><p class="eyebrow">vLLM-Ascend　/　故障复盘</p>
+<h1>只写一个槽位，<br>为什么九个专家都变了？</h1>
+<p class="intro">DeepSeek V4.1 Flash 仍能答对约 97% 的题，DSpark 的草稿接受率却一路下滑。在单张 A3 上，两个 BF16 张量和一次复制就能复现故障。</p>
+<div class="links"><a href="https://github.com/vllm-project/vllm-ascend/pull/25455">DSpark #25455</a><a href="https://github.com/vllm-project/vllm-ascend/pull/27565">NZ #27565</a></div></div>
+<figure class="plate">
+<span class="fnum">单卡复现　/　dst[0].copy_(src[0])</span>
+<p class="tag">预期结果 <small>只写第 0 槽</small></p><div class="slotgrid" aria-hidden="true"><b class="ok">100</b><b>11</b><b>12</b><b>13</b><b>14</b><b>15</b><b>16</b><b>17</b><b>18</b></div>
+<p class="tag">NZ 切片实测 <small>另 8 槽被覆盖</small></p><div class="slotgrid" aria-hidden="true"><b class="ok">100</b><b class="bad">101</b><b class="bad">102</b><b class="bad">103</b><b class="bad">104</b><b class="bad">105</b><b class="bad">106</b><b class="bad">107</b><b class="bad">108</b></div>
+<p class="tag">限定字节数写回 <small>保留其余 8 槽</small></p><div class="slotgrid" aria-hidden="true"><b class="ok">100</b><b>11</b><b>12</b><b>13</b><b>14</b><b>15</b><b>16</b><b>17</b><b>18</b></div>
+<figcaption>每格表示一个本地专家槽。旧值为 10～18，源值为 100～108。仅写槽 0 时，第二格理应还是 11，实测却变成了 101。</figcaption>
+</figure></div></header>
+<main class="shell layout" id="article">
+<div class="toc"><strong>排查记录</strong><nav aria-label="文章目录"><a href="#s1"><span>01</span>发现异常</a>
+<a href="#s2"><span>02</span>开关对照</a>
+<a href="#s3"><span>03</span>接收缓冲区</a>
+<a href="#s4"><span>04</span>追踪真实迁移</a>
+<a href="#s5"><span>05</span>复现槽位覆盖</a>
+<a href="#s6"><span>06</span>按槽写回</a>
+<a href="#s7"><span>07</span>整机复测</a>
+<a href="#s8"><span>08</span>复查清单</a></nav></div>
+<article>
+<section id="s1"><span class="sect">01　/　发现异常</span>
+<h2>模型仍在答对题，解码却变慢了</h2>
+
+<p>给 DSpark 草稿模型启用专家并行负载均衡（EPLB）后，服务可以启动，专家也能迁移。第一批同口径的 12 条测试里，草稿 token 接受率却从 <strong>58.86% 降到了 35.28%</strong>。每轮平均产出从 3.94 个 token 降到 2.76 个。此时只测了 8 道题，答题准确率的波动不足以判断模型质量。</p>
+<p>投机解码时，草稿模型一次提议多个 token，主模型负责验证。草稿专家权重出错，主模型仍有机会纠正错误提议。最终答案可能依旧正确，但每轮留下的 token 变少，解码需要更多轮。于是我们把<strong>答案、接受率、吞吐</strong>分开测。</p>
+<aside class="note"><p><strong>最终发现两个问题。</strong> 把三维 NZ 权重展平后再分配缓冲区，会丢失矩阵布局信息。保留三维形状后，从接收栈的槽 0 复制到权重栈的槽 0，仍可能覆盖整栈。在这套 A3 环境中，修正写回后，GSM8K 阶段的接受率从 43.59% 回到 50.71%，基线为 50.76%。</p></aside>
+<p class="sub" lang="en"><strong>English summary.</strong> On the tested Ascend stack, an NZ slot-zero copy overwrote all nine experts. Preserving the 3D buffer layout and bounding each device copy restored draft acceptance in this deployment. See the <a href="#s5">reproducer</a>, <a href="#s6">fix</a> and <a href="#s7">results</a>.</p>
+<h3>先固定实验条件</h3>
+<p>单节点 A3，16 个 NPU 设备，TP4 × DP4，EP16。主模型为 W4A8，草稿专家实测为 BF16。主模型有 384 个逻辑专家，草稿模型有 128 个。两者的 EPLB 统计不能直接按行拼接。<a href="https://github.com/vllm-project/vllm-ascend/pull/25455">#25455</a> 补齐了 DSpark 的 MoE 层数、冗余副本加载和异宽统计聚合，给后续迁移排查提供了运行条件。</p>
+<p>主模型始终开启 EPLB，配置 16 个冗余专家。草稿关闭 EPLB 时，128 个专家依然存在，均分后每个 rank 有 8 个槽。开启并增加 16 个副本后，每个 rank 有 (128 + 16) ÷ 16 = 9 个槽。槽号是本地存储位置，槽内承载的逻辑专家可以随重排改变。</p>
+<details><summary>查看 G9 中影响复现的启动参数</summary>
+<p>下列为关键参数节选。沿用能运行该模型的量化、通信、内存与图配置。对照组关闭草稿 EPLB 时移除草稿冗余数覆盖，主模型设置不变。</p><pre tabindex="0"><code>--data-parallel-size 4
+--tensor-parallel-size 4
+--enable-expert-parallel
+--enable-eplb
+--quantization ascend
+--async-scheduling
+--eplb-config '{"num_redundant_experts":16,"draft_num_redundant_experts":16,"use_async":true,"policy":"stair","window_size":128,"step_interval":400,"log_balancedness":false}'
+--speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_enable_eplb":true}'
+--additional-config '{"enable_fused_mc2":1,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'</code></pre><p>服务使用 V2 Model Runner 和 FULL_DECODE_ONLY。定位用的单卡进程报告 torch 2.13.0+cpu、torch-npu 2.13.0.post1。部署使用 vLLM 0.35 系列，文末给出关键变更的固定提交。早期各轮没有完整保存全部镜像修订号。</p>
+</details>
+<h3>怎么算接受率</h3>
+<p>每个阶段开始前和结束后各抓一次 <code>/metrics</code>。按引擎和原始标签配对做差，再汇总四个 DP 引擎。预热单独计数。若进程重启或计数回退，重新取起点。不要把窗口百分比直接做算术平均。</p>
+<pre tabindex="0"><code>N = Δ vllm:spec_decode_num_drafts_total
+D = Δ vllm:spec_decode_num_draft_tokens_total
+A = Δ vllm:spec_decode_num_accepted_tokens_total
+V = Δ vllm:spec_decode_num_verified_tokens_total   # 有此指标时记录
+
+草稿接受率       = A / D
+平均每轮产出     = 1 + A / N
+送验比例         = V / D
+已送验 token 接受率 = A / V</code></pre>
+<p>例子取自最初的 16K、32K 并发 8 各 6 条。基线 N=24,959、D=124,795、A=73,460，开启后的 N=35,599、D=177,995、A=62,788。两组 D/N 都是 5。下面的全量测试扩大了输入和并发范围，不能把这 12 条的比例直接拼进去。</p>
+</section>
+<section id="s2"><span class="sect">02　/　开关对照</span>
+<h2>先换窗口，再单独关闭融合 MC2</h2>
+
+<p>全量性能集包含 16K、32K、64K 输入，每种并发 4 和 8，每个请求输出 1,024 个 token，每个用例重复 4 遍。评测集是 1,319 条 GSM8K。下表两列都是<strong>草稿 token 接受率</strong>，右列不代表答题正确率。</p>
+<div class="scroll" tabindex="0" role="region" aria-label="第一批 · 预热后先测性能，再跑 GSM8K"><table><caption>第一批 · 预热后先测性能，再跑 GSM8K</caption>
+<thead><tr><th scope="col">组别</th><th scope="col">草稿代码</th><th scope="col">草稿 EPLB</th><th scope="col">MC2</th><th scope="col">窗口</th><th scope="col">性能</th><th scope="col">GSM8K</th></tr></thead>
+<tbody>
+<tr><th scope="row">G1</th><td>基线</td><td>关</td><td>1</td><td>默认</td><td>56.97%</td><td>50.77%</td></tr>
+<tr><th scope="row">G2</th><td>#25455</td><td>开</td><td>1</td><td>默认</td><td>33.01%</td><td>24.71%</td></tr>
+<tr><th scope="row">G3</th><td>基线</td><td>关</td><td>1</td><td>128</td><td>56.62%</td><td>51.10%</td></tr>
+<tr class="focus"><th scope="row">G4</th><td>#25455</td><td>开</td><td>1</td><td>128</td><td>33.55%</td><td>24.72%</td></tr>
+<tr class="focus"><th scope="row">G5</th><td>#25455</td><td>开</td><td>0</td><td>128</td><td>56.07%</td><td>50.62%</td></tr>
+<tr><th scope="row">G6</th><td>基线</td><td>关</td><td>0</td><td>128</td><td>57.11%</td><td>50.89%</td></tr>
+<tr><th scope="row">G7</th><td>再加三维布局修复</td><td>开</td><td>1</td><td>128</td><td>51.81%</td><td>34.67%</td></tr>
+</tbody></table></div>
+<p>把窗口从默认值缩到 128，G2 到 G4 的评测接受率只从 24.71% 变到 24.72%。这让“只要窗口小于间隔就能解决”失去了支持。随后锁定 <code>step_interval=400</code>、<code>window_size=128</code>。只改 <code>enable_fused_mc2</code>，G4 到 G5 的性能接受率提高了 <strong>22.52 个百分点</strong>，GSM8K 阶段提高 25.90 个百分点。</p>
+<p>关闭融合开关会同时改变多个执行路径。G3 说明带融合的八槽草稿能正常运行，G5 说明关闭融合的九槽草稿可以工作。下一步需要区分九槽计算、权重布局和动态搬运。单靠这组开关实验，无法把问题归到融合算子内部。</p>
+<p>G6 到 G5 则是关闭融合后，对比基线与开启草稿 EPLB 的部署。评测接受率只差 0.27 个百分点。它给出了临时规避办法，也给后续恢复融合时设定了参照。</p>
+<details><summary>用原始增量复算 G3 到 G6 的接受率</summary>
+<p>下表使用各阶段的计数器差值。N 是投机轮数，D 是提议数，A 是接受数。G3 到 G6 的性能输入由 GSM8K 拼接，前缀复用率设置为 0%，评测使用 raw_copy 模式。</p><div class="scroll" tabindex="0" role="region" aria-label="四个 DP 引擎汇总，排除预热"><table><caption>四个 DP 引擎汇总，排除预热</caption>
+<thead><tr><th scope="col">组别</th><th scope="col">性能 N</th><th scope="col">性能 D</th><th scope="col">性能 A</th><th scope="col">评测 N</th><th scope="col">评测 D</th><th scope="col">评测 A</th></tr></thead>
+<tbody>
+<tr><th scope="row">G3</th><td>51,363</td><td>256,815</td><td>145,421</td><td>92,312</td><td>461,560</td><td>235,880</td></tr>
+<tr><th scope="row">G4</th><td>73,483</td><td>367,415</td><td>123,268</td><td>150,919</td><td>754,595</td><td>186,513</td></tr>
+<tr><th scope="row">G5</th><td>51,745</td><td>258,725</td><td>145,067</td><td>95,446</td><td>477,230</td><td>241,576</td></tr>
+<tr><th scope="row">G6</th><td>51,050</td><td>255,250</td><td>145,772</td><td>95,019</td><td>475,095</td><td>241,766</td></tr>
+</tbody></table></div>
+</details>
+</section>
+<section id="s3"><span class="sect">03　/　接收缓冲区</span>
+<h2>第一处问题出在重新分配缓冲区</h2>
+
+<p>主模型用了 W4A8，草稿层却可以是 BF16。查看草稿层的 <code>w13_weight</code> 和 <code>w2_weight</code>，发现融合路径将多个专家作为一个三维 FRACTAL_NZ 张量保存。BF16 是数值类型，NZ 是存储布局。对 BF16 做 NZ 格式转换，元素精度仍然是 BF16。</p>
+<h3>同一个 view，两个不同的分配结果</h3>
+<p>设权重逻辑形状为 <code>[E, K, N]</code>。<code>view(E, -1)</code> 保留 E 行，将其余维度合并为 K×N 列。原权重继续持有同一块存储。问题发生在下一步，EPLB 把这个视图交给 <code>empty_like</code>，为迁移重新申请接收缓冲区。</p>
+<pre tabindex="0"><code>live = layer.w13_weight                   # [9, 32, 64]
+flat = live.view(9, -1)                   # [9, 2048]，仍引用 live
+old_buffer = torch.empty_like(flat)        # 按二维描述分配
+fixed_buffer = torch.empty_like(live)      # 保留原矩阵边界</code></pre>
+<p>第一次合成试验先失败在格式检查。输出是 <code>fmt=2</code>（ND），没有走到要验证的 NZ 路径。核对服务的内部格式设置后，在独立进程中启用内部格式，显式做 NZ 转换，并逐个确认 <code>fmt=29</code>。这一步避免了用普通连续矩阵测试出一个误导性的“通过”。</p>
+<div class="scroll" tabindex="0" role="region" aria-label="A3 实测 · 数字均为存储元素数，非字节数"><table><caption>A3 实测 · 数字均为存储元素数，非字节数</caption>
+<thead><tr><th scope="col">原始形状</th><th scope="col">原始容量</th><th scope="col">二维视图形状</th><th scope="col">视图容量</th><th scope="col">按视图新建</th><th scope="col">按原形状新建</th></tr></thead>
+<tbody>
+<tr><th scope="row">[9,32,64]</th><td>18,432</td><td>[9,2048]</td><td>18,432</td><td>32,768</td><td>18,432</td></tr>
+<tr><th scope="row">[9,32,32]</th><td>9,216</td><td>[9,1024]</td><td>9,216</td><td>16,384</td><td>9,216</td></tr>
+</tbody></table></div>
+<p>标准 16 位 NZ 使用 16 × 16 的矩阵分块。原来每个专家的 32 × 64 矩阵都对齐，容量为 9 × 32 × 64。新矩阵只有 9 行，补齐到 16 行就成了 16 × 2,048 = 32,768。多出的 14,336 个位置是物理填充。这里的 16 来自矩阵分块，和 EP 卡数、冗余专家数恰好相同。</p>
+<details><summary>查看格式检查和分配日志节选</summary>
+<p>以下输出删除了进程、路径及无关字段。<code>legacy_flat</code> 一行只选取形状和容量。</p><pre tabindex="0"><code>RuntimeError: Unexpected first-layer NZ metadata. See NZ_ALLOC. No fallback buffer was used.
+
+NZ_ALLOC  legacy_flat  w13
+export     fmt=29  shape=[9,2048]  logical_elements=18432  storage_elements=18432
+buffer     fmt=29  shape=[9,2048]  logical_elements=18432  storage_elements=32768
+first_layer
+empty_like fmt=29  shape=[9,32,64] logical_elements=18432  storage_elements=18432</code></pre>
+</details>
+<p>还有一个容易忽略的歧义。<code>[9,16,32]</code> 和 <code>[9,32,16]</code> 展平后都是 <code>[9,512]</code>。仅凭展平后的形状，已经分不清两种矩阵。<a href="https://github.com/vllm-project/vllm-ascend/commit/6134980aee1f92f6a00f1efdc302ce2aeb9dfd4b">第一版修复</a>保留符合条件的三维 NZ 权重，让接收端看到原始矩阵边界。</p>
+<h3>第一次修复为什么还不够</h3>
+<p>G4 到 G7 的性能接受率从 33.55% 提升到 51.81%，但同一服务接着答题时只剩 34.67%。这两组分别运行，不能据此证明全部差距都来自分配。为排除性能压测累积状态的影响，我们重启各组服务，预热 4 遍后直接评测。</p>
+<div class="scroll" tabindex="0" role="region" aria-label="第二批 · 预热后直接跑 1,319 题"><table><caption>第二批 · 预热后直接跑 1,319 题</caption>
+<thead><tr><th scope="col">组别</th><th scope="col">相对条件</th><th scope="col">预热接受率</th><th scope="col">评测接受率</th><th scope="col">答题准确率</th></tr></thead>
+<tbody>
+<tr><th scope="row">G3-1</th><td>基线，草稿 EPLB 关</td><td>56.49%</td><td>50.76%</td><td>96.59%</td></tr>
+<tr><th scope="row">G5-1</th><td>#25455，MC2 关</td><td>57.77%</td><td>50.95%</td><td>96.74%</td></tr>
+<tr class="focus"><th scope="row">G7-1</th><td>三维布局，MC2 开</td><td>50.74%</td><td>43.59%</td><td>96.51%</td></tr>
+<tr><th scope="row">G8-1</th><td>同 G7-1，间隔 1,000,000</td><td>56.79%</td><td>约 50.75%</td><td>97.04%</td></tr>
+</tbody></table></div>
+<p>G7-1 的评测分窗从 48.48% 降到 36.69%，基线也有尾段下滑，但从 52.76% 到 47.32% 的降幅更小。G8-1 只把 <code>step_interval</code> 从 400 拉长到 1,000,000，短测接受率接近基线。这个开关影响两套模型，采样时间与平台时钟还存在偏差，G8-1 只能帮助排查方向。下一步要直接观察重排时什么内容变了。</p>
+<details><summary>为什么预热也会改变模型状态</summary>
+<p>预热由真实请求构成，能触发负载统计和重排。<a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/distributed/eplb/eplb_state.py#L597-L603">vLLM 0.35 初始化</a>把计数放在间隔约四分之三处。设成 400，约 100 步就可能首次触发。异步模式下，所有层提交完毕后才重新计数。正常周期在临近触发时收集最近的负载窗口，窗口 128 不会额外增加 128 步。详见<a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/distributed/eplb/eplb_state.py#L809-L845">周期提交</a>和<a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/distributed/eplb/eplb_state.py#L905-L924">采集条件</a>。</p>
+</details>
+</section>
+<section id="s4"><span class="sect">04　/　追踪真实迁移</span>
+<h2>在真实迁移前后，给每个专家留下指纹</h2>
+
+<p>G7-2 仍用第一版布局修复，在独立源码副本中加探针，手动发送 40 轮请求。深度取样会触发格式转换和同步，这一组只用来定位故障，吞吐数据不纳入性能对照。</p>
+<h3>先分清没有送验，还是送验后没接受</h3>
+<p>压测中途保存的 83 个有效窗口约每 5 秒采一次。合计 71,319 轮，D 和 V 都是 356,595，A 为 173,551。<strong>每个有效窗口都有 V = D。</strong> 这段流量里的接受率下降，发生在提议送验之后。</p>
+<pre tabindex="0"><code>N=590   D=2950 V=2950 A=1758 accept_pct=59.5932
+N=542   D=2710 V=2710 A=1969 accept_pct=72.6568
+…
+N=1096  D=5480 V=5480 A=2332 accept_pct=42.5547
+N=791   D=3955 V=3955 A=1542 accept_pct=38.9886</code></pre>
+<p class="sub">将节选从首个有效窗口起每约 60 秒分组，以 ΣA / ΣD 重新计算，依次为 60.21%、57.18%、52.98%、49.35%、49.25%、41.79%、34.49%。最后一段可能不足一分钟。<a href="g7-2-windows.csv" download="g7-2-windows.csv">下载 83 个窗口的计数增量</a>，其中只有相对时间和四项计数。</p>
+<h3>沿迁移链设置四个观察点</h3>
+<ol>
+<li><strong>REGISTER / LAYOUT</strong>　核对模型、层、实际权重、导出的张量和独立接收区，确认 shape、dtype、格式、偏移、存储容量以及引用关系。</li>
+<li><strong>PLAN</strong>　记录旧布局和目标布局。用逻辑专家编号对齐同一层、同一个投影，区分保留槽、本地换槽、远端迁入以及重复副本。</li>
+<li><strong>BEFORE</strong>　写回前读实际模型权重和本轮有效的接收槽。对重复副本按计划追溯真正的来源槽，未使用的接收槽可能保留旧值。</li>
+<li><strong>COMMIT</strong>　写回后再读模型，核对目标槽的专家内容是否正确，保留槽是否仍与写回前一致，并检查可见的路由表与计划。</li>
+</ol>
+<p>为避开待验证的切片复制路径，探针先把整栈转回 ND，再逐槽展平。每个槽均匀取最多 512 个值，对选中值的原始字节计算 16 字节 BLAKE2b 指纹。以首次写回前的跨 rank 内容为参照。指纹变化说明采样值改变，指纹一致仍可能漏掉未采样位置。第一次观测也不能替代 checkpoint 真值。</p>
+<pre tabindex="0"><code>REGISTER  draft   layers=3   backend=AscendHixlEplbCommunicator
+REGISTER  target  layers=40  backend=AscendHixlEplbCommunicator
+LAYOUT    w13_weight  [9,5120,4608]  BF16  fmt=29  storage=212336640
+LAYOUT    w2_weight   [9,2304,5120]  BF16  fmt=29  storage=106168320</code></pre>
+<p>这次实机的两个投影都保留了三维形状，存储元素数与逻辑元素数一致。16 个 rank 共记录 96 条布局信息。接收缓冲区与原始权重布局匹配。接下来最有诊断价值的是那些<strong>计划要求原地保留</strong>的槽。</p>
+<div class="scroll" tabindex="0" role="region" aria-label="G7-2 · 按本地槽 0 是否迁移分组"><table><caption>G7-2 · 按本地槽 0 是否迁移分组</caption>
+<thead><tr><th scope="col">槽 0 状态</th><th scope="col">保留槽 × 投影的比较次数</th><th scope="col">指纹变化</th><th scope="col">变化占比</th></tr></thead>
+<tbody>
+<tr><th scope="row">未迁移</th><td>68</td><td>0</td><td>0%</td></tr>
+<tr class="focus"><th scope="row">发生迁移</th><td>184</td><td>184</td><td>100%</td></tr>
+</tbody></table></div>
+<p>第一轮里，rank 1、第 0 层、第 7 槽承载逻辑专家 15，两个投影都变了，计划却没有移动这个槽。第一轮共出现 46 次保留样本变化，远端接收区当时没有观察到异常。第二、三轮才出现远端内容不匹配。一个合理解释是被污染的模型权重在下一轮成了发送源，因此不能把后续的远端异常直接判成 HIXL 传错。</p>
+<details><summary>查看诊断覆盖率和逐层输出</summary>
+<p>每层只在前三次提交做深度取样。日志中的 816 次 COMMIT 是各 rank 记录数，按 16 个 rank 拼齐后有 51 次完整层提交。各类异常可能来自同一条迁移链，不能累加成错误专家总数。</p><pre tabindex="0"><code>ranks=16  LAYOUT=96  BEFORE=816  COMMIT=816
+route_checks=144  complete_layer_commits=51  changed_slots=6720
+buffer_samples=2340  live_samples=2592
+live.unchanged=184  buffer.remote=134  live.changed=134  preexisting_drift=158
+
+cycle  layer  kept  flip  badRemote
+  1      0      14    14       0
+  1      1      24    18       0
+  1      2      42    14       0
+  2      0      38    32      12
+  2      1      24    18      16
+  2      2      26    24      10
+  3      0      32    24      38
+  3      1      26    18      28
+  3      2      26    22      30</code></pre><p>kept 为保留样本，flip 为写回前后发生变化的保留样本，badRemote 为远端接收异常样本。这里只用分组和变化先后确定下一步的复现条件。</p>
+</details>
+</section>
+<section id="s5"><span class="sect">05　/　复现槽位覆盖</span>
+<h2>拿掉模型和通信，单卡能否复现？</h2>
+
+<p>我们回头检查了最先通过的双卡测试。Gloo 和 HIXL 各跑通了 4 轮，但它们设计的迁移计划都让槽 0 留在原地。后来才知道，这恰好绕开了故障条件。</p>
+<details><summary>早期双卡测试的报错和重跑输出</summary>
+<p>第一次 HIXL 测试在集合通信初始化时中断，尚未检验权重。换到空闲设备后重新执行，得到以下节选。两次运行的差异不足以判定这次初始化失败的具体原因。</p><pre tabindex="0"><code>InitializeHcclComm: ErrorNo: 503900 Call hccl api failed, ret: 0x7
+
+NZ_ALLOC {"cycle": 0, "event": "cycle_pass", "explicit": true}
+NZ_ALLOC {"cycle": 1, "event": "cycle_pass", "explicit": true}
+NZ_ALLOC {"cycle": 2, "event": "cycle_pass", "explicit": false}
+NZ_ALLOC {"cycle": 3, "event": "cycle_pass", "explicit": false}</code></pre>
+</details>
+<h3>只写槽 0，检查所有槽</h3>
+<p>第一次用常数给各槽编号。模型权重从 10 到 18，接收缓冲区从 100 到 108。让 vLLM 的 <code>copy_rows</code> 只写槽 0。检查目标槽会得到 <code>target_ok True</code>，容易误以为通过。把目标张量整体转回 ND，逐槽比较，才看到另外 8 个槽都变了。</p>
+<pre tabindex="0"><code>(9, 32, 64) fmt 2  slot 0 target_ok True extra [] whole_src False src_ok True
+(9, 32, 64) fmt 29 slot 1 target_ok True extra [] whole_src False src_ok True
+(9, 32, 64) fmt 29 slot 8 target_ok True extra [] whole_src False src_ok True
+(9, 32, 64) fmt 29 slot 0 target_ok True extra [1, 2, 3, 4, 5, 6, 7, 8] whole_src True src_ok True</code></pre>
+<p>随后把调用缩减为一次切片复制。为了检查槽内元素的顺序，用固定种子的随机整数构造 BF16 旧值，再加 128 构造新值。新旧值域不重叠。确认两个整栈地址独立，形状、步长、格式正确，存储无额外填充，写入前先整栈读回校验。核心步骤如下。</p>
+<pre tabindex="0"><code>dst = npu.npu_format_cast(old.npu(), 29)
+src = torch.empty_like(dst)
+src.copy_(npu.npu_format_cast(new.npu(), 29))
+torch.npu.synchronize()
+
+expected = old.clone()
+expected[0] = new[0]
+dst[0].copy_(src[0], non_blocking=True)
+torch.npu.synchronize()
+
+got = npu.npu_format_cast(dst, 2).cpu()
+bad = [j for j in range(9) if not torch.equal(got[j], expected[j])]
+whole_src = torch.equal(got, new)
+src_ok = torch.equal(npu.npu_format_cast(src, 2).cpu(), new)</code></pre>
+<p>先测两种小矩阵，再用与线上两个投影相同的形状生成合成数据。每种形状都在 ND 槽 0 和 NZ 槽 1、8 上做对照。四种形状的 NZ 都在 <code>0 → 0</code> 时复现了整栈覆盖。</p>
+<pre tabindex="0"><code>G72 slice (9, 5120, 4608) fmt 2 src_dst [(0, 0)] bad [] whole_src False src_ok True
+G72 slice (9, 5120, 4608) fmt 29 src_dst [(1, 1)] bad [] whole_src False src_ok True
+G72 slice (9, 5120, 4608) fmt 29 src_dst [(8, 8)] bad [] whole_src False src_ok True
+G72 slice (9, 5120, 4608) fmt 29 src_dst [(0, 0)] bad [1, 2, 3, 4, 5, 6, 7, 8] whole_src True src_ok True
+G72 slice (9, 2304, 5120) fmt 29 src_dst [(0, 0)] bad [1, 2, 3, 4, 5, 6, 7, 8] whole_src True src_ok True</code></pre>
+<p>两个槽 0 的切片都从各自存储的起点开始。此时观察到的写入范围等于整个源栈。实验能确定这个环境下的外部行为，尚未追踪 torch-npu 内部究竟选择了哪条复制分支。因为脚本连模型、融合计算和跨卡通信都没有启动，复现这一故障不依赖它们。</p>
+<aside class="note"><p><strong>这也解释了为什么接受率会越跑越低。</strong> 迁移只给部分接收槽填入本轮新权重。如果整栈一起写回，保留槽可能被上轮残留或尚未填充的数据覆盖。路由仍可指向计划中的正确槽号，读到的内容却已改变。后续迁移还能把这些内容带到别处。这个机制与分轮指纹变化吻合。</p></aside>
+<h3>下载并运行单卡对照</h3>
+<p><a href="check_nz_slot.py" download="check_nz_slot.py">下载 check_nz_slot.py</a>。在装有 torch-npu 和 vLLM-Ascend 编译扩展的环境中使用一张空闲的可见设备，脚本选择逻辑设备 0。默认只用小矩阵。第二条命令另测实际投影形状，需要更多主机和设备内存。全程使用合成张量，无需下载模型。</p>
+<pre tabindex="0"><code>python3 -u check_nz_slot.py
+G72_REAL=1 python3 -u check_nz_slot.py</code></pre>
+<p>脚本先输出原始切片对照，再加载 Ascend 扩展执行定长复制。请同时检查 <code>slice</code> 和 <code>d2d</code> 两组输出。末行的 PASS 只统计后者。如果新版运行库已修复切片行为，对照中的 <code>bad</code> 也可能为空。</p>
+</section>
+<section id="s6"><span class="sect">06　/　按槽写回</span>
+<h2>沿用迁移计划，只复制指定的字节</h2>
+
+<p>在 <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/distributed/eplb/rebalance_execute.py#L531-L598">vLLM 0.35 的 move_from_buffer 和 copy_rows</a> 中，前者决定哪些槽要写入、哪些副本要共用同一个来源。后者在这里逐行调用 <code>d[i].copy_(s[j], non_blocking=True)</code>。我们保留上游的行计划，在 Ascend 侧处理实际复制。</p>
+<div class="scroll" tabindex="0" role="region" aria-label="两次改动承担不同职责"><table><caption>两次改动承担不同职责</caption>
+<thead><tr><th scope="col">位置</th><th scope="col">改动前</th><th scope="col">改动后</th></tr></thead>
+<tbody>
+<tr><th scope="row">导出专家权重</th><td>整栈张量展平到 [E,K×N]</td><td>符合条件的 NZ 保留 [E,K,N]</td></tr>
+<tr><th scope="row">从缓冲区写回</th><td>对源和目标槽做切片复制</td><td>命中 0 → 0 的合格栈按计划定长复制</td></tr>
+</tbody></table></div>
+<h3>一个计划里可以多次读同一份权重</h3>
+<p>例如，接收槽 0 同时供本地槽 0 和槽 2 使用。接收槽 3 写到槽 3，槽 1 和其余槽必须保留。直接用目标槽号查接收区，会把槽 2 的来源搞错。按上游给出的成对索引复制就能保留副本语义。</p>
+<pre tabindex="0"><code>src_rows = [0, 3, 0]
+dst_rows = [0, 3, 2]
+
+# 等价地址计算示意。实际调用会把这些描述符一次提交。
+slot_bytes = K * N * weight.element_size()
+for s, d in zip(src_rows, dst_rows, strict=True):
+    src_addr = buffer.data_ptr() + s * slot_bytes
+    dst_addr = weight.data_ptr() + d * slot_bytes
+    # 仅复制 slot_bytes，不能使用整栈的存储长度</code></pre>
+<p>两个投影每槽分别是 45 MiB 和 22.5 MiB。<code>swap_blocks_batch</code> 在当前 NPU 流上执行设备内复制，方向参数为该算子定义的 2。这条路径保留原始模型权重地址和 NZ 布局，推理时无需逐 token 做格式转换。</p>
+<h3>哪些张量会走这条路径</h3>
+<ul>
+<li><a href="https://github.com/vllm-project/vllm-ascend/blob/484b6708ce41d1000a76379c01b0f330b93e6335/vllm_ascend/ops/fused_moe/routed_experts.py#L441-L474">导出阶段</a>和<a href="https://github.com/vllm-project/vllm-ascend/blob/484b6708ce41d1000a76379c01b0f330b93e6335/vllm_ascend/distributed/eplb/expert_copy.py#L17-L64">定长复制函数</a>按实际张量判断。要求三维、BF16 或 FP16、NPU 上的 FRACTAL_NZ、连续、零偏移，两个矩阵维度均为 16 的倍数。</li>
+<li><a href="https://github.com/vllm-project/vllm-ascend/blob/484b6708ce41d1000a76379c01b0f330b93e6335/vllm_ascend/patch/platform/patch_eplb.py#L1003-L1027">copy_rows 适配</a>只在计划包含成对的 <code>0 → 0</code> 时启用。对满足条件的独立源栈、目标栈，整批按原计划逐对复制。普通 ND、独立专家列表以及混合参数中不满足条件的张量沿用原路径。</li>
+<li>进入定长复制后再核对设备、形状、步长、类型、物理容量和行索引。源槽可重复，目标槽不可重复。描述不匹配、存在额外物理填充或找不到算子时中止，避免按错误跨度复制。</li>
+</ul>
+<p>保留不同矩阵形状可能增加接收缓冲区数量。迁移时还需要在 CPU 构建地址和长度数组。下文的整机测试包含这些开销，但没有单独测峰值显存或每次复制的耗时。</p>
+<div class="scroll" tabindex="0" role="region" aria-label="单卡 BF16 · 每种形状各做四组 D2D 校验"><table><caption>单卡 BF16 · 每种形状各做四组 D2D 校验</caption>
+<thead><tr><th scope="col">场景</th><th scope="col">源 → 目标</th><th scope="col">通过形状数</th></tr></thead>
+<tbody>
+<tr><th scope="row">只写首槽</th><td>0 → 0</td><td>4 / 4</td></tr>
+<tr><th scope="row">非零槽</th><td>1 → 1，8 → 8</td><td>4 / 4</td></tr>
+<tr><th scope="row">多槽同写</th><td>0 → 0，2 → 2，4 → 4</td><td>4 / 4</td></tr>
+<tr><th scope="row">跨槽与重复来源</th><td>0 → 7，8 → 0，8 → 2</td><td>4 / 4</td></tr>
+</tbody></table></div>
+<pre tabindex="0"><code>G72 d2d (9, 5120, 4608) fmt 29 src_dst [(0, 0)] bad [] whole_src False src_ok True
+G72 d2d (9, 2304, 5120) fmt 29 src_dst [(0, 7), (8, 0), (8, 2)] bad [] whole_src False src_ok True
+G72 D2D PASS 16 / 16</code></pre>
+<p>四种形状均逐元素验证了整个目标栈和未改动的源栈。这里直接调用复制算子，覆盖了比适配器触发条件更广的索引组合。要证明服务在真实重排期间恢复，还需要回到整机。</p>
+</section>
+<section id="s7"><span class="sect">07　/　整机复测</span>
+<h2>将重排间隔恢复为 400 步，回到整机验证</h2>
+
+<p>G9 继续开启草稿 EPLB 和融合 MC2。主草各设 16 个冗余专家，窗口 128，重排间隔 400。G7-1 与 G9 都应用了 <a href="https://github.com/vllm-project/vllm-ascend/pull/25455">#25455</a> 的 <a href="https://github.com/vllm-project/vllm-ascend/commit/5383f9233049be3eb74d3c8dbc9bbd9c46e0985b">5383f9233</a>，G9 再把 <a href="https://github.com/vllm-project/vllm-ascend/pull/27565">#27565</a> 从三维布局版本更新到包含定长写回的 <a href="https://github.com/vllm-project/vllm-ascend/commit/484b6708ce41d1000a76379c01b0f330b93e6335">484b6708c</a>。服务正常运行，不启用指纹探针。</p>
+<h3>先确认重排确实发生</h3>
+<p>按日志去重后，主模型有 10 次周期提交，草稿有 11 次。每个草稿周期都有 3 个层发生变化。下面是两次草稿提交的关键字段。它们证明多次发生了迁移，无法从中得出每次具体写了哪个槽。</p>
+<pre tabindex="0"><code>Ascend async EPLB cycle committed: model=(draft)
+  mean=1.1849-&gt;1.1647 p95=1.2958-&gt;1.2532 changed_layers=3 rank_transfers=391 cross_node_transfers=0
+Ascend async EPLB cycle committed: model=(draft)
+  mean=1.2362-&gt;1.1639 p95=1.3899-&gt;1.2617 changed_layers=3 rank_transfers=388 cross_node_transfers=0</code></pre>
+<p>这里的 mean、p95 表示策略在同一批负载上评估布局前后的层级不均衡程度。它们和压测期间逐轮 QPS 的峰均比使用不同数据，不能拿来代替权重正确性检查。</p>
+<h3>答题准确率和草稿接受率恢复到什么水平</h3>
+<figure class="plot"><span class="fnum">预热后直接评测　/　GSM8K 草稿接受率，横轴 0 至 100%</span>
+<div class="bar"><strong>G3-1</strong><span class="new"><i style="width:50.76%"></i></span><b>50.76%</b></div>
+<div class="bar"><strong>G5-1</strong><span class="new"><i style="width:50.95%"></i></span><b>50.95%</b></div>
+<div class="bar"><strong>G7-1</strong><span class="old"><i style="width:43.59%"></i></span><b>43.59%</b></div>
+<div class="bar"><strong>G9</strong><span class="new"><i style="width:50.71%"></i></span><b>50.71%</b></div>
+<figcaption>G7-1 保留了三维布局，G9 还限定了写回字节数。后者的接受率高 7.12 个百分点，距 G3-1 基线仅 0.05 个百分点。</figcaption></figure>
+<div class="scroll" tabindex="0" role="region" aria-label="1,319 道题 · 每组均在预热后直接评测"><table><caption>1,319 道题 · 每组均在预热后直接评测</caption>
+<thead><tr><th scope="col">组别</th><th scope="col">关键条件</th><th scope="col">接受率</th><th scope="col">每轮产出</th><th scope="col">答题准确率</th></tr></thead>
+<tbody>
+<tr><th scope="row">G3-1</th><td>基线，草稿 EPLB 关</td><td>50.76%</td><td>3.54</td><td>96.59%</td></tr>
+<tr><th scope="row">G5-1</th><td>草稿 EPLB 开，MC2 关</td><td>50.95%</td><td>3.55</td><td>96.74%</td></tr>
+<tr><th scope="row">G7-1</th><td>三维布局，MC2 开</td><td>43.59%</td><td>3.18</td><td>96.51%</td></tr>
+<tr class="focus"><th scope="row">G9</th><td>三维布局和定长写回，MC2 开</td><td>50.71%</td><td>3.54</td><td>96.66%</td></tr>
+</tbody></table></div>
+<p>G9 共记录 95,320 轮，前 7 个窗口按轮数加权为 52.07%，随后 5 个为 50.02%。最后两个窗口降至 45.15% 和 41.02%。<strong>尾段仍有下滑，整场没有重现 G7-1 的大幅损失。</strong> G9 做了 12 遍预热，另三组各做 4 遍，前置负载有所不同。</p>
+<figure class="plot">
+<span class="fnum">G9　/　GSM8K 草稿 token 接受率 · 每窗口约 20 秒</span>
+<svg viewBox="0 0 606 220" role="img" aria-labelledby="g9-title g9-desc" xmlns="http://www.w3.org/2000/svg">
+<title id="g9-title">G9 评测期间 14 个窗口的接受率</title>
+<desc id="g9-desc">前七个窗口约 52%，接下来五个约 50%。最后两个窗口为 45.15% 和 41.02%。末窗只有 512 轮，逐窗数据见下表。</desc>
+<g style="font:19px system-ui,sans-serif;fill:#475e61">
+<path d="M48 22.00h520" stroke="#d2deda"/><text x="4" y="27">55%</text>
+<path d="M48 72.00h520" stroke="#d2deda"/><text x="4" y="77">50%</text>
+<path d="M48 122.00h520" stroke="#d2deda"/><text x="4" y="127">45%</text>
+<path d="M48 172.00h520" stroke="#d2deda"/><text x="4" y="177">40%</text>
+<text x="48" y="200" text-anchor="middle">1</text><text x="88" y="200" text-anchor="middle">2</text><text x="128" y="200" text-anchor="middle">3</text><text x="168" y="200" text-anchor="middle">4</text><text x="208" y="200" text-anchor="middle">5</text><text x="248" y="200" text-anchor="middle">6</text><text x="288" y="200" text-anchor="middle">7</text><text x="328" y="200" text-anchor="middle">8</text><text x="368" y="200" text-anchor="middle">9</text><text x="408" y="200" text-anchor="middle">10</text><text x="448" y="200" text-anchor="middle">11</text><text x="488" y="200" text-anchor="middle">12</text><text x="528" y="200" text-anchor="middle">13</text><text x="568" y="200" text-anchor="middle">14</text>
+</g>
+<polyline points="48,44.30 88,56.80 128,57.70 168,48.80 208,50.40 248,58.50 288,43.30 328,72.70 368,65.10 408,72.80 448,77.30 488,70.20 528,120.50 568,161.80" stroke="#08695c" stroke-width="3.2" fill="none" stroke-linejoin="round"/>
+<circle cx="48" cy="44.30" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 1 · 7510 轮 · 52.77%</title></circle>
+<circle cx="88" cy="56.80" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 2 · 5170 轮 · 51.52%</title></circle>
+<circle cx="128" cy="57.70" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 3 · 7769 轮 · 51.43%</title></circle>
+<circle cx="168" cy="48.80" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 4 · 7170 轮 · 52.32%</title></circle>
+<circle cx="208" cy="50.40" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 5 · 6871 轮 · 52.16%</title></circle>
+<circle cx="248" cy="58.50" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 6 · 7525 轮 · 51.35%</title></circle>
+<circle cx="288" cy="43.30" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 7 · 6938 轮 · 52.87%</title></circle>
+<circle cx="328" cy="72.70" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 8 · 7617 轮 · 49.93%</title></circle>
+<circle cx="368" cy="65.10" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 9 · 7374 轮 · 50.69%</title></circle>
+<circle cx="408" cy="72.80" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 10 · 8118 轮 · 49.92%</title></circle>
+<circle cx="448" cy="77.30" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 11 · 8339 轮 · 49.47%</title></circle>
+<circle cx="488" cy="70.20" r="5" stroke="#fff" stroke-width="1.5" fill="#075e54"><title>窗口 12 · 8276 轮 · 50.18%</title></circle>
+<circle cx="528" cy="120.50" r="5" stroke="#fff" stroke-width="1.5" fill="#ac4522"><title>窗口 13 · 6131 轮 · 45.15%</title></circle>
+<circle cx="568" cy="161.80" r="5" stroke="#fff" stroke-width="1.5" fill="#ac4522"><title>窗口 14 · 512 轮 · 41.02%</title></circle>
+</svg>
+<figcaption>横轴为采样窗口序号，纵轴为接受率。末尾两点也计入整体值。最后一个窗口只有 512 轮，占全程 0.54%。</figcaption></figure>
+<details><summary>查看 14 个窗口及加权方法</summary>
+<div class="scroll" tabindex="0" role="region" aria-label="G9 · 每轮提议 5 个 token"><table><caption>G9 · 每轮提议 5 个 token</caption>
+<thead><tr><th scope="col">窗口</th><th scope="col">投机轮数 N</th><th scope="col">草稿接受率</th><th scope="col">每轮产出</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>7,510</td><td>52.77%</td><td>3.64</td></tr>
+<tr><th scope="row">2</th><td>5,170</td><td>51.52%</td><td>3.58</td></tr>
+<tr><th scope="row">3</th><td>7,769</td><td>51.43%</td><td>3.57</td></tr>
+<tr><th scope="row">4</th><td>7,170</td><td>52.32%</td><td>3.62</td></tr>
+<tr><th scope="row">5</th><td>6,871</td><td>52.16%</td><td>3.61</td></tr>
+<tr><th scope="row">6</th><td>7,525</td><td>51.35%</td><td>3.57</td></tr>
+<tr><th scope="row">7</th><td>6,938</td><td>52.87%</td><td>3.64</td></tr>
+<tr><th scope="row">8</th><td>7,617</td><td>49.93%</td><td>3.50</td></tr>
+<tr><th scope="row">9</th><td>7,374</td><td>50.69%</td><td>3.53</td></tr>
+<tr><th scope="row">10</th><td>8,118</td><td>49.92%</td><td>3.50</td></tr>
+<tr><th scope="row">11</th><td>8,339</td><td>49.47%</td><td>3.47</td></tr>
+<tr><th scope="row">12</th><td>8,276</td><td>50.18%</td><td>3.51</td></tr>
+<tr><th scope="row">13</th><td>6,131</td><td>45.15%</td><td>3.26</td></tr>
+<tr><th scope="row">14</th><td>512</td><td>41.02%</td><td>3.05</td></tr>
+</tbody></table></div><p>本次 D/N 为 5，用各窗口的 N 加权复算约 50.713%。表中比例保留两位小数，每轮产出按显示值近似计算。去掉最后不足 4,000 轮的窗口，前 13 窗线性拟合约为每窗 −0.39 个百分点。纳入全部 14 窗约为 −0.59 个百分点。斜率对收尾样本敏感，不能据它断言各组衰减速度完全相同。<a href="g9-windows.csv" download="g9-windows.csv">下载 G9 窗口数据</a>。</p>
+</details>
+<h3>再看性能压测</h3>
+<p>G9 在评测之后跑性能，G3 在评测之前跑性能。两组各完成 24/24 次，报告的请求成功率均为 100%。G3 的性能阶段接受率是 56.62%，G9 是 <strong>58.75%</strong>，每轮产出从 3.83 增至 3.94。这里的对照是 G3，上一张表用的是另一次直接评测的 G3-1。</p>
+<div class="scroll" tabindex="0" role="region" aria-label="G3 → G9 · 每行分别取四遍均值"><table><caption>G3 → G9 · 每行分别取四遍均值</caption>
+<thead><tr><th scope="col">输入 × 并发</th><th scope="col">输出吞吐 (token/s)</th><th scope="col">TPOT (ms)</th><th scope="col">TTFT (ms)</th></tr></thead>
+<tbody>
+<tr><th scope="row">16K × 4</th><td>309.2 → 358.0 (+15.8%)</td><td>10.4 → 9.6 (−8.2%)</td><td>948 → 391</td></tr>
+<tr><th scope="row">16K × 8</th><td>618.3 → 640.3 (+3.6%)</td><td>9.9 → 10.1 (+2.3%)</td><td>770 → 460</td></tr>
+<tr><th scope="row">32K × 4</th><td>237.8 → 233.3 (−1.9%)</td><td>13.0 → 13.5 (+3.8%)</td><td>4,124 → 3,412</td></tr>
+<tr><th scope="row">32K × 8</th><td>470.0 → 518.8 (+10.4%)</td><td>12.8 → 11.9 (−7.2%)</td><td>2,683 → 2,120</td></tr>
+<tr><th scope="row">64K × 4</th><td>159.5 → 163.2 (+2.4%)</td><td>19.0 → 17.5 (−7.9%)</td><td>6,600 → 7,882</td></tr>
+<tr><th scope="row">64K × 8</th><td>355.9 → 479.2 (+34.6%)</td><td>15.9 → 13.5 (−15.2%)</td><td>4,384 → 2,479</td></tr>
+</tbody></table></div>
+<p>按各用例相对变化等权平均，输出吞吐提高 10.8%（5/6 上升），每输出一个 token 的耗时 TPOT 降低 5.4%（4/6 改善），首 token 时延 TTFT 降低 26.9%。百分比沿用未取整数据计算的报告值。64K 并发 4 的 TTFT 反而升了 19.4%。吞吐提升最大的 64K 并发 8，四遍范围从 284.2～412.5 变为 408.5～646.9 token/s，两组仍有交叠。比较同时改变了代码和草稿 EPLB，测试顺序也有差异，不能把均值归因于单个补丁。</p>
+<details><summary>未解决的性能波动与 foreground_wait_ms</summary>
+<p>在 16K 输入、1K 输出、并发 8 的 12 遍预热里，4 遍 QPS 约为 0.25，其余 8 遍约为 0.58。各遍 QPS 的最大值除以平均值约为 1.42。以下为保留两位小数的逐遍记录和两条主模型 HIXL 日志节选。</p><pre tabindex="0"><code>QPS   0.31  0.52  0.21  0.59  0.23  0.54  0.52  0.66  0.24  0.59  0.56  0.62
+
+layers=40  background_transfer_ms=101.419  foreground_wait_ms=18517.981  bytes=16689334272
+layers=40  background_transfer_ms=93.815   foreground_wait_ms=1.606      bytes=16653711360</code></pre><p>两次主模型传输的字节数接近，前台等待却相差很大。<a href="https://github.com/vllm-project/vllm-ascend/blob/484b6708ce41d1000a76379c01b0f330b93e6335/vllm_ascend/distributed/eplb/eplb_state.py#L965-L990">就绪检查代码</a>累计了等待前一次异步集合通信完成以及读取就绪标志的时间，不能把这个值当成单个请求的阻塞时长。没有同步的慢请求和迁移时间线，尚不能将这些慢轮归因于重排、窗口大小或本次写回。复测时应统一时钟，逐轮记录请求起止、并发和阶段边界，再对齐周期提交与等待。</p>
+</details>
+</section>
+<section id="s8"><span class="sect">08　/　复查清单</span>
+<h2>如何确认修复覆盖了故障条件</h2>
+
+<p>这次最有用的检验是给每个不应移动的槽设定独立的预期值。目标写对、通信成功、答题准确率稳定，都可能同时发生在保留槽已经损坏的情况下。</p>
+<ol>
+<li><strong>检查真实格式。</strong> 确认实际导出与接收张量的 dtype、格式、形状、偏移、槽跨度和存储容量。先验证测试真的创建了 NZ。</li>
+<li><strong>构造会写槽 0 的迁移。</strong> 保留若干其他槽，在接收区填入可识别的哨兵值。对照迁移计划检查所有槽，包括保留槽和重复来源。</li>
+<li><strong>分开验证数据和路由。</strong> 整栈转 ND 后再逐元素比较。按层、投影和逻辑专家对齐源和目标，另查映射表是否指向预期槽位。</li>
+<li><strong>回到真实负载。</strong> 恢复正常重排间隔，用提交日志确认发生了多次迁移。分开记录预热、性能、评测计数，保留尾段和失败记录。</li>
+</ol>
+<h3>双卡 HIXL 还要单独验证</h3>
+<p><a href="https://github.com/vllm-project/vllm-ascend/blob/484b6708ce41d1000a76379c01b0f330b93e6335/tests/e2e/pull_request/two_card/test_hixl_eplb_registration.py#L82-L135">更新后的回归用例</a>把缓冲区填为 −1，经过 <code>move_to_buffer</code> 和 <code>move_from_buffer</code>，让本地槽 0、8 分别接收对端槽 8、0，槽 1～7 保持不变。对整栈做零容差比较。在配套 vLLM-Ascend 源码根目录，使用两张空闲可见 NPU 运行下列用例。</p>
+<pre tabindex="0"><code>python3 -m pytest -vv -rs \
+  tests/e2e/pull_request/two_card/test_hixl_eplb_registration.py::test_hixl_stacked_nz_expert_writeback</code></pre>
+<p>分别确认 BF16 和 FP16 都出现 PASSED。可见设备不足或上游没有 <code>copy_rows</code> 会触发跳过。截至这次记录，尚未取得这两个用例在该修订上的双卡通过日志。CPU 模拟测试验证了分支选择、保留槽、混合参数、非法索引和填充检查，无法覆盖 NPU 实际的写入范围。</p>
+<aside class="note"><p><strong>结论适用范围</strong></p><p>单卡实验定位了该 A3 软件栈的 BF16 NZ 整栈覆盖，G9 验证了 DeepSeek V4.1 Flash 与 DSpark 在这套配置下的恢复效果。FP16 双卡、其他硬件、其他量化组合和长期运行仍需各自验证。</p></aside>
+<h3>代码与复现材料</h3>
+<ul>
+<li><a href="https://github.com/vllm-project/vllm-ascend/pull/25455">DSpark 草稿 EPLB 适配 #25455</a> · 注册、冗余副本权重映射和不同专家数的负载聚合。</li>
+<li><a href="https://github.com/vllm-project/vllm-ascend/pull/27565">NZ 专家布局与写回修复 #27565</a> · <a href="https://github.com/vllm-project/vllm-ascend/commit/6134980aee1f92f6a00f1efdc302ce2aeb9dfd4b">保留矩阵形状</a>、<a href="https://github.com/vllm-project/vllm-ascend/commit/484b6708ce41d1000a76379c01b0f330b93e6335">限制复制长度</a>。</li>
+<li><a href="check_nz_slot.py" download="check_nz_slot.py">单卡对照脚本</a> · <a href="g7-2-windows.csv" download="g7-2-windows.csv">G7-2 计数增量</a> · <a href="g9-windows.csv" download="g9-windows.csv">G9 评测窗口</a>。</li>
+</ul>
+<p class="sub">本文根据实机测试记录、排查脚本和修复提交整理。日志按问题节选，部分字段缩写或换行，保留关键数值。下载数据使用相对时间或窗口序号，已移除设备标识、个人信息、内部任务编号与部署路径。</p>
+</section>
+</article></main>
+<footer><div class="shell"><a href="../../">← DeepInfer · EPLB 技术分享</a><a href="#top">返回文首 ↑</a></div></footer>
+</body>
+</html>
