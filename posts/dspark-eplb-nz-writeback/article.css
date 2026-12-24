@@ -171,7 +171,6 @@ figure .fnum{letter-spacing:.04em}
 article pre{overflow-wrap:normal}
 @media(max-width:960px){
  .toc nav a{min-height:44px}
- .toc nav a:nth-child(13){grid-column:1/-1}
 }
 @media(max-width:560px){
  .hero h1{font-size:clamp(1.45rem,7.2vw,2.06rem)}
